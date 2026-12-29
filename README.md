@@ -30,7 +30,7 @@ Notes:
 * Dedicated Raspbian variants (`*-raspbian` tags) are built for `arm64v8` only.
 
 **Note**: As of the Node-RED 5.0.0 release, we are no longer building docker images for previous versions. At the same
-time, images with NodeJS up to 22 (excluded) are dropped.
+time, images with NodeJS below 24 are dropped. `node-red-contrib-homekit-bridged` 2.x requires Node-RED >= 5.0.0.
 
 #### Verify the published architecture
 
@@ -39,7 +39,7 @@ You can verify the architectures available for a given tag using Docker Buildx:
 ```bash
 docker buildx imagetools inspect nrchkb/node-red-homekit:latest
 # or a specific tag, e.g. Node/variant tagged image
-docker buildx imagetools inspect nrchkb/node-red-homekit:latest-22
+docker buildx imagetools inspect nrchkb/node-red-homekit:latest-24
 ```
 
 ### Quick Start (for those already running Docker)
@@ -159,6 +159,11 @@ work well.
 
 ### Upgrade to the latest image
 
+> **Upgrading from node-red-contrib-homekit-bridged 1.x:** Version 2.x is a major upgrade with breaking changes. Back
+> up your Node-RED data directory (including flows, credentials, `nrchkb` and `homekit-persist`) **before** following
+> the steps below. Review the [upstream upgrade notes](https://www.npmjs.com/package/node-red-contrib-homekit-bridged)
+> before deploying the new image.
+
 Suppose there is a new `nrchkb/node-red-homekit` image available? How do I make use of this new image?
 
 1) Find the id of your current deployed container:
@@ -259,6 +264,9 @@ docker container ls
 ```
 
 6) To update to the latest image:
+
+If you are upgrading from node-red-contrib-homekit-bridged 1.x, review the breaking-change warning under
+[Upgrade to the latest image](#upgrade-to-the-latest-image) and back up your data directory before updating.
 
 The command below stops the current running container, removes it and removes the image.
 

@@ -1,4 +1,4 @@
-name: Docker images - build
+name: Docker images
 
 permissions:
   contents: read
@@ -8,19 +8,26 @@ concurrency:
   cancel-in-progress: true
 
 on:
+  pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable release tag to publish (vX.Y.Z); checked out explicitly
+        required: false
+        type: string
   release:
     types: [ published ]
   repository_dispatch:
     types: [ docker-build ]
 
+env:
+  LATEST_NODE: 24
+  DEFAULT_IMAGE: nrchkb/node-red-homekit
+  DEV_IMAGE: nrchkb/node-red-homekit-dev
+
 jobs:
   build:
     timeout-minutes: 90
-    env:
-      LATEST_NODE: 24
-      DEFAULT_IMAGE: nrchkb/node-red-homekit
-      DEV_IMAGE: nrchkb/node-red-homekit-dev
     runs-on: ubuntu-latest
 
     defaults:
@@ -28,136 +35,182 @@ jobs:
         shell: bash
 
     strategy:
+      fail-fast: false
       matrix:
         node: [ 24 ]
         suffix: [ "", "-minimal", "-raspbian" ]
 
     steps:
-      - name: Login to DockerHub
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.client_payload.tag || github.event.release.tag_name || github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Resolve build settings
+        id: settings
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          DISPATCH_TAG: ${{ github.event.client_payload.tag }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MATRIX_NODE: ${{ matrix.node }}
+          MATRIX_SUFFIX: ${{ matrix.suffix }}
+        run: |
+          set -euo pipefail
+
+          NODE_RED_VERSION="$(jq -r '.dependencies["node-red"]' package.json)"
+          HOMEKIT_BRIDGED_VERSION="$(jq -r '.dependencies["node-red-contrib-homekit-bridged"]' package.json)"
+          BUILD_DATE="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          HEAD_SHA="$(git rev-parse HEAD)"
+
+          REQUESTED_TAG=""
+          STABLE_ELIGIBLE="true"
+          case "$EVENT_NAME" in
+            release)
+              REQUESTED_TAG="$RELEASE_TAG"
+              if [[ "$PRERELEASE" == "true" ]]; then
+                STABLE_ELIGIBLE="false"
+              fi
+              ;;
+            repository_dispatch)
+              REQUESTED_TAG="$DISPATCH_TAG"
+              ;;
+            workflow_dispatch)
+              REQUESTED_TAG="$INPUT_TAG"
+              ;;
+            pull_request)
+              STABLE_ELIGIBLE="false"
+              ;;
+          esac
+
+          IS_RELEASE="false"
+          if [[ "$STABLE_ELIGIBLE" == "true" && "$REQUESTED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            TAG_COMMIT="$(git rev-parse -q --verify "refs/tags/${REQUESTED_TAG}^{commit}" 2>/dev/null || true)"
+            if [[ -n "$TAG_COMMIT" && "$TAG_COMMIT" == "$HEAD_SHA" ]]; then
+              IS_RELEASE="true"
+            elif [[ "$EVENT_NAME" != "repository_dispatch" ]]; then
+              echo "::warning::Tag ${REQUESTED_TAG} does not point to the checked-out commit; building dev image instead"
+            fi
+          elif [[ -n "$REQUESTED_TAG" && "$EVENT_NAME" != "pull_request" && "$EVENT_NAME" != "repository_dispatch" ]]; then
+            echo "::warning::Ignoring non-stable or prerelease tag ${REQUESTED_TAG}; building dev image instead"
+          fi
+
+          if [[ "$EVENT_NAME" == "repository_dispatch" && "$IS_RELEASE" != "true" ]]; then
+            echo "::error::Release dispatch requires a stable tag at the checked-out commit (got '${REQUESTED_TAG}')"
+            exit 1
+          fi
+
+          IS_LATEST="false"
+          if [[ "$IS_RELEASE" == "true" ]]; then
+            IMAGE="$DEFAULT_IMAGE"
+            VERSION="${REQUESTED_TAG#v}"
+
+            LATEST_STABLE_TAG="$(
+              git tag --list 'v*' |
+                grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' |
+                sort -V |
+                tail -n 1
+            )"
+            if [[ "$REQUESTED_TAG" == "$LATEST_STABLE_TAG" ]]; then
+              IS_LATEST="true"
+            fi
+          else
+            IMAGE="$DEV_IMAGE"
+            if [[ -n "$REQUESTED_TAG" ]]; then
+              VERSION="${REQUESTED_TAG#v}"
+            elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+              VERSION="pr-${PR_NUMBER}"
+            else
+              VERSION="${REF_NAME:-dev}"
+            fi
+            VERSION="${VERSION//\//-}"
+            VERSION="$(printf '%s' "$VERSION" | sed 's/[^A-Za-z0-9._-]/-/g')"
+          fi
+
+          PUSH="false"
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            PUSH="true"
+          fi
+
+          IMAGE_SUFFIX="$MATRIX_SUFFIX"
+          BASE_SUFFIX="$MATRIX_SUFFIX"
+          PLATFORMS="linux/amd64,linux/arm64"
+          FFMPEG_OS="alpine"
+          if [[ "$MATRIX_SUFFIX" == "-raspbian" ]]; then
+            PLATFORMS="linux/arm64"
+            BASE_SUFFIX=""
+            FFMPEG_OS="raspbian"
+          fi
+
+          TAGS=()
+          if [[ "$IS_RELEASE" == "true" ]]; then
+            TAGS+=("$IMAGE:${VERSION}${IMAGE_SUFFIX}")
+            if [[ "$IS_LATEST" == "true" && "$MATRIX_NODE" == "$LATEST_NODE" ]]; then
+              TAGS+=("$IMAGE:latest${IMAGE_SUFFIX}")
+            fi
+            TAGS+=("$IMAGE:${VERSION}-${MATRIX_NODE}${IMAGE_SUFFIX}")
+            if [[ "$IS_LATEST" == "true" ]]; then
+              TAGS+=("$IMAGE:latest-${MATRIX_NODE}${IMAGE_SUFFIX}")
+            fi
+          else
+            TAGS+=("$IMAGE:${VERSION}${IMAGE_SUFFIX}")
+            TAGS+=("$IMAGE:${VERSION}-${MATRIX_NODE}${IMAGE_SUFFIX}")
+          fi
+
+          {
+            echo "version=$VERSION"
+            echo "head_sha=$HEAD_SHA"
+            echo "node_red_version=$NODE_RED_VERSION"
+            echo "homekit_bridged_version=$HOMEKIT_BRIDGED_VERSION"
+            echo "build_date=$BUILD_DATE"
+            echo "platforms=$PLATFORMS"
+            echo "base_suffix=$BASE_SUFFIX"
+            echo "ffmpeg_os=$FFMPEG_OS"
+            echo "push=$PUSH"
+            echo "tags<<TAGS_EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "TAGS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Docker Hub
+        if: steps.settings.outputs.push == 'true'
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-      - name: Show Env
-        run: env
-      - name: Docker Metadata
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          flavor: |
-            latest=false
-            suffix=-${{matrix.node}}${{matrix.suffix}}
-          images: |
-            ${{ env.DEFAULT_IMAGE }}
-          tags: |
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-      - name: Setup QEMU
-        uses: docker/setup-qemu-action@v4
-      - name: Setup Docker buildx
-        uses: docker/setup-buildx-action@v4
-      - name: Get Date
-        id: date
-        run: echo "date=$(date +'%Y-%m-%dT%H:%M:%SZ')" >> $GITHUB_OUTPUT
-      - name: Get NRCHKB Version
-        id: nrchkbVersion
-        run: |
-          HOMEKIT_BRIDGED_VERSION=$(grep -oE "\"node-red-contrib-homekit-bridged\": \"(\w*.\w*.\w*.\w*.\w*.)" package.json | cut -d\" -f4)
-          echo "version=$HOMEKIT_BRIDGED_VERSION" >> $GITHUB_OUTPUT
-      - name: Set Node-RED Version
-        id: nodeRedVersion
-        run: |
-          NODE_RED_VERSION=$(grep -oE "\"node-red\": \"(\w*.\w*.\w*.\w*.\w*.)" package.json | cut -d\" -f4)
-          echo "version=$NODE_RED_VERSION" >> $GITHUB_OUTPUT
-      - name: Set Image Settings
-        id: imageSettings
-        run: |
-          TAGS=""
-          while IFS= read -r TAG;do
-            if [ -z  "$TAGS" ]; then
-              TAGS=$TAG
-            else
-              TAGS="$TAGS,$TAG"
-            fi
-          done <<< "${{ steps.meta.outputs.tags }}"
 
-          CURRENT_TAG="$(echo "$GITHUB_REF" | awk -F '/' '{ print $3}')"
-
-          if [[ ! "$CURRENT_TAG" =~ ^v[0-9\.-]*$ ]]; then
-            CURRENT_TAG="$(git describe --tags --abbrev=0)"
-          fi
-
-          echo "current tag $CURRENT_TAG"
-
-          if [[ "$CURRENT_TAG" =~ ^v[0-9\.-]*$ ]]; then
-            IMAGE=${{ env.DEFAULT_IMAGE }}
-            PUSH="true"
-            VERSION=${CURRENT_TAG:1}
-            if [ "${{ matrix.node }}" == "${{ env.LATEST_NODE }}" ] && [ "${{ matrix.suffix}}" == "" ]; then
-              TAGS="$TAGS,$IMAGE:$VERSION,$IMAGE:latest"
-            elif [ "${{ matrix.node }}" == "${{ env.LATEST_NODE }}" ] && [ "${{ matrix.suffix}}" == "-minimal" ]; then
-              TAGS="$TAGS,$IMAGE:$VERSION,$IMAGE:latest-minimal"
-            elif [ "${{ matrix.node }}" == "${{ env.LATEST_NODE }}" ] && [ "${{ matrix.suffix}}" == "-raspbian" ]; then
-              TAGS="$TAGS,$IMAGE:$VERSION,$IMAGE:latest-raspbian"
-            fi
-            TAGS="$TAGS,$IMAGE:latest-${{ matrix.node }}"
-            if [ "${{ matrix.suffix}}" != "" ]; then
-              TAGS="$TAGS,$IMAGE:latest-${{ matrix.node }}${{ matrix.suffix }}"
-            fi
-          else
-            IMAGE=${{ env.DEV_IMAGE }}
-            if [[ "$CURRENT_TAG" == *"dev"*  || "$CURRENT_TAG" == *"beta"* ]]; then
-              PUSH="true"
-            else
-              PUSH="false"
-            fi
-            VERSION=${CURRENT_TAG}
-            TAGS=$(echo $TAGS | sed 's!${{ env.DEFAULT_IMAGE}}!${{ env.DEV_IMAGE }}!')
-            if [ "${{ matrix.node }}" == "${{ env.LATEST_NODE }}" ] && [ "${{ matrix.suffix}}" == "" ]; then
-              TAGS="$TAGS,$IMAGE:$VERSION"
-            fi
-          fi
-
-          PLATFORMS=""
-          SUFFIX=""
-          if [[ "${{matrix.suffix}}" == "-raspbian" ]]; then
-            PLATFORMS="linux/arm64"
-            SUFFIX=""
-            FFMPEG_OS="raspbian"
-          else
-            PLATFORMS="linux/amd64, linux/arm64"
-            SUFFIX="${{ matrix.suffix }}"
-            FFMPEG_OS="alpine"
-          fi
-
-          echo $TAGS
-
-          echo "tags=$TAGS" >> $GITHUB_OUTPUT
-          echo "push=$PUSH" >> $GITHUB_OUTPUT
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "platforms=$PLATFORMS" >> $GITHUB_OUTPUT
-          echo "suffix=$SUFFIX" >> $GITHUB_OUTPUT
-          echo "ffmpegOS=$FFMPEG_OS" >> $GITHUB_OUTPUT
       - name: Build and push
-        id: build-push
         uses: docker/build-push-action@v7
-        continue-on-error: true
         with:
           context: .
-          platforms: ${{ steps.imageSettings.outputs.platforms }}
-          push: ${{ steps.imageSettings.outputs.push }}
           file: .docker/Dockerfile.alpine
+          platforms: ${{ steps.settings.outputs.platforms }}
+          push: ${{ steps.settings.outputs.push == 'true' }}
+          tags: ${{ steps.settings.outputs.tags }}
+          labels: |
+            org.opencontainers.image.created=${{ steps.settings.outputs.build_date }}
+            org.opencontainers.image.revision=${{ steps.settings.outputs.head_sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.settings.outputs.version }}
           build-args: |
             NODE_VERSION=${{ matrix.node }}
-            BUILD_DATE=${{ steps.date.outputs.date }}
-            BUILD_VERSION=${{ steps.imageSettings.outputs.version }}
-            BUILD_REF=${{ env.GITHUB_SHA }}
-            NODE_RED_VERSION=${{ steps.nodeRedVersion.outputs.version }}
-            HOMEKIT_BRIDGED_VERSION=${{ steps.nrchkbVersion.outputs.version }}
-            FFMPEG_OS=${{ steps.imageSettings.outputs.ffmpegOS }}
-            TAG_SUFFIX=${{ steps.imageSettings.outputs.suffix }}
-          tags: ${{ steps.imageSettings.outputs.tags }}
+            BUILD_DATE=${{ steps.settings.outputs.build_date }}
+            BUILD_VERSION=${{ steps.settings.outputs.version }}
+            BUILD_REF=${{ steps.settings.outputs.head_sha }}
+            NODE_RED_VERSION=${{ steps.settings.outputs.node_red_version }}
+            HOMEKIT_BRIDGED_VERSION=${{ steps.settings.outputs.homekit_bridged_version }}
+            FFMPEG_OS=${{ steps.settings.outputs.ffmpeg_os }}
+            TAG_SUFFIX=${{ steps.settings.outputs.base_suffix }}
+          cache-from: type=gha,scope=image-${{ matrix.node }}${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.node }}${{ matrix.suffix }}

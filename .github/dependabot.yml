@@ -9,3 +9,12 @@ updates:
         update-types: [ "version-update:semver-major" ]
       - dependency-name: "node-red-contrib-homekit-bridged"
         update-types: [ "version-update:semver-major" ]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

@@ -14,60 +14,115 @@ on:
 
 jobs:
   release:
-    name: Check for new features to be released
+    name: Prepare release
     runs-on: ubuntu-latest
-    if: ${{ github.ref == 'refs/heads/master' }}
+    if: github.ref == 'refs/heads/master'
     timeout-minutes: 20
+
     defaults:
       run:
         shell: bash
+
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Changes since last tag
+          token: ${{ secrets.NRCHKB_DOCKER }}
+
+      - name: Check for changes since last tag
         id: diff
         run: |
+          set -euo pipefail
+
           LAST_TAG="$(git describe --tags --abbrev=0)"
-          CURRENT_TAG="${{ github.ref }}"
-          CHANGES="$(git diff $LAST_TAG $CURRENT_TAG --stat)"
+          CHANGES="$(git diff "$LAST_TAG" HEAD --stat)"
 
           ANY_CHANGES='false'
-          if [[ "$CHANGES" != "" ]]; then
+          if [[ -n "$CHANGES" ]]; then
             ANY_CHANGES='true'
           fi
 
-          echo "last-tag=$LAST_TAG" >> $GITHUB_OUTPUT
-          echo "any_changes=$ANY_CHANGES" >> $GITHUB_OUTPUT
+          {
+            echo "last-tag=$LAST_TAG"
+            echo "any_changes=$ANY_CHANGES"
+          } >> "$GITHUB_OUTPUT"
 
           echo "from: $LAST_TAG"
-          echo "to: $CURRENT_TAG"
+          echo "to: $GITHUB_SHA"
           echo "changes: $ANY_CHANGES"
-      - name: Setup Node.js
-        if: ${{ steps.diff.outputs.any_changes == 'true' }}
-        uses: actions/setup-node@v6
+
+      - name: Detect prepared package version
+        id: version-prep
+        if: steps.diff.outputs.any_changes == 'true'
+        run: |
+          set -euo pipefail
+
+          PACKAGE_VERSION="$(jq -r '.version' package.json)"
+          PACKAGE_TAG="v${PACKAGE_VERSION}"
+
+          if git rev-parse -q --verify "refs/tags/${PACKAGE_TAG}" >/dev/null 2>&1; then
+            echo "needs_bump=true" >> "$GITHUB_OUTPUT"
+            echo "prepared_tag=" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_bump=false" >> "$GITHUB_OUTPUT"
+            echo "prepared_tag=${PACKAGE_TAG}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node.js
+        if: steps.diff.outputs.any_changes == 'true'
+        uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Bump
-        if: ${{ steps.diff.outputs.any_changes == 'true' }}
+
+      - name: Bump version and create tag
         id: version-bump
-        uses: phips28/gh-action-bump-version@master
+        if: steps.diff.outputs.any_changes == 'true' && steps.version-prep.outputs.needs_bump == 'true'
+        uses: phips28/gh-action-bump-version@v12.0.2
         with:
           tag-prefix: v
         env:
           GITHUB_TOKEN: ${{ secrets.NRCHKB_DOCKER }}
-      - name: Checkout
-        if: ${{ steps.diff.outputs.any_changes == 'true' }}
-        uses: actions/checkout@v6
-      - name: Create release
-        if: ${{ steps.diff.outputs.any_changes == 'true' }}
-        uses: softprops/action-gh-release@v2
+
+      - name: Tag prepared package version
+        id: prepared-tag
+        if: steps.diff.outputs.any_changes == 'true' && steps.version-prep.outputs.needs_bump == 'false'
+        env:
+          TAG: ${{ steps.version-prep.outputs.prepared_tag }}
+        run: |
+          set -euo pipefail
+
+          git tag "$TAG"
+          git push origin "refs/tags/$TAG"
+          echo "newTag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve release tag
+        id: release-tag
+        if: steps.diff.outputs.any_changes == 'true'
+        env:
+          BUMPED_TAG: ${{ steps.version-bump.outputs.newTag }}
+          PREPARED_TAG: ${{ steps.prepared-tag.outputs.newTag }}
+        run: |
+          set -euo pipefail
+
+          TAG="${BUMPED_TAG:-$PREPARED_TAG}"
+          if [[ -z "$TAG" ]]; then
+            echo "::error::No release tag was produced"
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub release
+        if: steps.diff.outputs.any_changes == 'true'
+        uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ steps.version-bump.outputs.newTag }}
-      - name: Dispatch release build
-        if: ${{ steps.diff.outputs.any_changes == 'true' }}
-        uses: peter-evans/repository-dispatch@v3
+          tag_name: ${{ steps.release-tag.outputs.tag }}
+
+      - name: Dispatch Docker build
+        if: steps.diff.outputs.any_changes == 'true'
+        uses: peter-evans/repository-dispatch@v4
         with:
           token: ${{ secrets.NRCHKB_DOCKER }}
           event-type: docker-build
+          client-payload: '{"tag": "${{ steps.release-tag.outputs.tag }}"}'
